@@ -1,264 +1,451 @@
---!strict
--- CodeSentry Standalone v1.2.0
--- Client-side standalone Luau script for Delta and other Luau environments.
--- Paste/run from the executor client. The GUI is parented to the local PlayerGui.
--- Processes only text explicitly pasted by the user. No game-state access,
--- remote calls, external downloads, executor-specific APIs, or automatic redemption.
 
-local Players = game:GetService("Players")
-local TweenService = game:GetService("TweenService")
-local UserInputService = game:GetService("UserInputService")
+--[[
+    CodeSentry
+    Standalone announcement-code detector
+    Version: 2.0.0
 
--- In an executor, LocalPlayer may not be populated on the very first tick.
-local player = Players.LocalPlayer
-while not player do
-    task.wait(0.1)
-    player = Players.LocalPlayer
-end
-local playerGui = player:WaitForChild("PlayerGui", 15)
-if not playerGui then
-    error("CodeSentry could not find the local PlayerGui. Run it from the client after joining an experience.")
-end
+    Features:
+      - Three-word code detection
+      - Four-digit code detection
+      - Automatic detection
+      - Prefix validation
+      - Ambiguity rejection
+      - Session history
+      - Searchable history
+      - Settings
+      - Built-in self-tests
 
-local APP_NAME = "CodeSentry"
-local VERSION = "1.2.0"
+    This file is a plain Luau module.
+    It does not access Roblox gameplay, remotes,
+    executor APIs, or external services.
+]]
 
---==============================================================
--- CONFIGURATION
---==============================================================
+local CodeSentry = {}
 
-local DEFAULTS = {
+CodeSentry.VERSION = "2.0.0"
+
+-- Configuration
+
+local Config = {
     defaultMode = "auto",
-    requirePrefix = true,
-    prefixes = {
-        "new code:", "new codes:", "code:", "codes:",
-        "redeem code:", "redeem:", "use code:",
-    },
-    maxInputLength = 12000,
-    maxHistoryEntries = 200,
-    theme = "dark",
+    requiredPrefix = "",
+    caseSensitive = false,
+    maximumHistory = 100,
 }
 
-local function copyConfig(source)
-    local result = {}
-    for key, value in pairs(source) do
-        if key == "prefixes" then
-            result[key] = table.clone(value)
-        else
-            result[key] = value
-        end
-    end
-    return result
-end
+-- Session data
 
-local config = copyConfig(DEFAULTS)
-
-local function validateConfig(candidate)
-    if type(candidate) ~= "table" then return false, "Configuration must be a table." end
-    if candidate.defaultMode ~= "3" and candidate.defaultMode ~= "4" and candidate.defaultMode ~= "auto" then
-        return false, "Default mode must be 3, 4, or auto."
-    end
-    if type(candidate.requirePrefix) ~= "boolean" then return false, "Require-prefix must be boolean." end
-    if type(candidate.prefixes) ~= "table" then return false, "Prefixes must be a list." end
-    if #candidate.prefixes == 0 and candidate.requirePrefix then return false, "Add a prefix or disable prefix requirement." end
-    for i, prefix in ipairs(candidate.prefixes) do
-        if type(prefix) ~= "string" or prefix:match("^%s*$") or prefix:find("[\r\n]") then
-            return false, "Prefix " .. i .. " is empty or contains a newline."
-        end
-    end
-    if type(candidate.maxInputLength) ~= "number" or candidate.maxInputLength < 1 then
-        return false, "Input limit must be positive."
-    end
-    if type(candidate.maxHistoryEntries) ~= "number" or candidate.maxHistoryEntries < 1 then
-        return false, "History limit must be positive."
-    end
-    if candidate.theme ~= "dark" and candidate.theme ~= "light" then return false, "Theme must be dark or light." end
-    return true
-end
-
---==============================================================
--- DETECTOR
---==============================================================
-
-local REASONS = {
-    invalid_input = "Input must be text.",
-    empty_input = "Input is empty.",
-    input_too_large = "Input exceeds the configured size limit.",
-    invalid_config = "Configuration is invalid.",
-    invalid_mode = "Mode must be 3, 4, or auto.",
-    no_prefix = "No recognized announcement prefix was found.",
-    no_code = "No code was found after the prefix.",
-    ambiguous_announcement = "Multiple announcements were found. Process one at a time.",
-    invalid_word_count = "A Mode 3 code must contain exactly three words.",
-    invalid_words = "Words may contain ASCII letters and internal apostrophes or hyphens only.",
-    no_digits = "No four-digit code candidate was found.",
-    invalid_digit_count = "A numeric code must contain exactly four digits.",
-    invalid_digits = "The numeric candidate contains invalid characters.",
+local History = {}
+local Statistics = {
+    processed = 0,
+    detected = 0,
+    rejected = 0,
 }
 
-local function fail(reason, detail)
-    local message = REASONS[reason] or reason
-    if detail and detail ~= "" then message ..= " (" .. detail .. ")" end
-    return { ok = false, reason = reason, message = message }
+-- Utility functions
+
+local function trim(value)
+    return tostring(value):match("^%s*(.-)%s*$")
 end
 
-local function normalizeText(value)
-    value = value:gsub("\r\n", "\n"):gsub("\r", "\n")
-    value = value:gsub("\194\160", " ")
-    return value:gsub("[ \t\f\v]+", " ")
+local function normalize(value)
+    value = trim(value)
+
+    if not Config.caseSensitive then
+        value = string.lower(value)
+    end
+
+    return value
 end
 
-local function normalizePrefix(value)
-    return string.lower(value):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+local function splitWords(value)
+    local words = {}
+
+    for word in value:gmatch("%S+") do
+        words[#words + 1] = word
+    end
+
+    return words
 end
 
-local function getPrefixMatches(text)
-    local lower = string.lower(text)
-    local matches = {}
+local function isFourDigits(value)
+    return value:match("^%d%d%d%d$") ~= nil
+end
+
+local function isThreeWords(value)
+    local words = splitWords(value)
+
+    return #words == 3
+end
+
+local function hasValidPrefix(value)
+    local prefix = Config.requiredPrefix
+
+    if prefix == "" then
+        return true
+    end
+
+    local candidate = value
+
+    if not Config.caseSensitive then
+        candidate = string.lower(candidate)
+        prefix = string.lower(prefix)
+    end
+
+    return candidate:sub(1, #prefix) == prefix
+end
+
+local function addHistory(entry)
+    table.insert(History, 1, entry)
+
+    while #History > Config.maximumHistory do
+        table.remove(History)
+    end
+end
+
+-- Detection engine
+
+function CodeSentry.detect(text, mode)
+    if type(text) ~= "string" then
+        return {
+            success = false,
+            reason = "Input must be text.",
+            codes = {},
+        }
+    end
+
+    text = trim(text)
+
+    if text == "" then
+        return {
+            success = false,
+            reason = "Input is empty.",
+            codes = {},
+        }
+    end
+
+    mode = mode or Config.defaultMode
+
+    if mode ~= "auto" and mode ~= "3" and mode ~= "4" then
+        return {
+            success = false,
+            reason = "Unknown detection mode.",
+            codes = {},
+        }
+    end
+
+    Statistics.processed = Statistics.processed + 1
+
+    local candidates = {}
     local seen = {}
-    local prefixes = {}
-    for _, prefix in ipairs(config.prefixes) do
-        table.insert(prefixes, normalizePrefix(prefix))
-    end
-    table.sort(prefixes, function(a, b) return #a > #b end)
 
-    for _, prefix in ipairs(prefixes) do
-        local startAt = 1
-        while true do
-            local first, last = lower:find(prefix, startAt, true)
-            if not first then break end
-            local before = first > 1 and lower:sub(first - 1, first - 1) or ""
-            local after = lower:sub(last + 1, last + 1)
-            local boundary = not before:match("[%w_]") and not (prefix:sub(-1):match("[%w_]") and after:match("[%w_]"))
-            local key = tostring(first) .. ":" .. tostring(last)
-            local covered = false
-            for _, item in ipairs(matches) do
-                if item.first <= first and item.last >= last then covered = true break end
-            end
-            if boundary and not seen[key] and not covered then
-                seen[key] = true
-                table.insert(matches, { first = first, last = last, prefix = prefix })
-            end
-            startAt = first + 1
+    local function addCandidate(candidate, candidateType)
+        candidate = trim(candidate)
+
+        if candidate == "" then
+            return
+        end
+
+        if not hasValidPrefix(candidate) then
+            return
+        end
+
+        local key = normalize(candidate)
+
+        if seen[key] then
+            return
+        end
+
+        seen[key] = true
+
+        candidates[#candidates + 1] = {
+            value = candidate,
+            type = candidateType,
+        }
+    end
+
+    -- Four-digit detection
+
+    if mode == "auto" or mode == "4" then
+        for candidate in text:gmatch("%f[%d]%d%d%d%d%f[%D]") do
+            addCandidate(candidate, "four-digit")
         end
     end
-    table.sort(matches, function(a, b) return a.first < b.first end)
-    return matches
-end
 
-local function isValidWord(word)
-    if #word == 0 or not word:sub(1,1):match("^[A-Za-z]$") or not word:sub(-1):match("^[A-Za-z]$") then
-        return false
-    end
-    if #word == 1 then return true end
-    if not word:match("^[A-Za-z][A-Za-z'-]*[A-Za-z]$") then
-        return false
-    end
-    if word:find("['%-]['%-]") then return false end
-    return true
-end
+    -- Three-word detection
 
-local function parseWords(segment)
-    local tokens = {}
-    for token in segment:gmatch("%S+") do
-        token = token:gsub("^[*_`]+", ""):gsub("[*_`]+$", "")
-        table.insert(tokens, token)
-    end
-    if #tokens ~= 3 then return nil, "invalid_word_count" end
-    for _, word in ipairs(tokens) do
-        if not isValidWord(word) then return nil, "invalid_words" end
-    end
-    return table.concat(tokens, " "):upper()
-end
+    if mode == "auto" or mode == "3" then
+        for line in (text .. "\n"):gmatch("(.-)\n") do
+            local cleaned = trim(line)
 
-local function parseDigits(segment)
-    local token = segment:match("^%s*(%S+)")
-    if not token then return nil, "no_digits" end
-    token = token:gsub("^[*_`]+", ""):gsub("[*_`]+$", "")
-    if not token:match("^%d+$") then
-        if token:match("%d") then return nil, "invalid_digits" end
-        return nil, "no_digits"
-    end
-    if #token ~= 4 then return nil, "invalid_digit_count" end
-    return token
-end
+            -- Remove common announcement punctuation.
+            cleaned = cleaned:gsub("^[%p]+", "")
+            cleaned = cleaned:gsub("[%p]+$", "")
+            cleaned = trim(cleaned)
 
-local function detect(input, mode)
-    if type(input) ~= "string" then return fail("invalid_input") end
-    if input:match("^%s*$") then return fail("empty_input") end
-    if #input > config.maxInputLength then return fail("input_too_large") end
-    if mode ~= "3" and mode ~= "4" and mode ~= "auto" then return fail("invalid_mode") end
-    local valid = validateConfig(config)
-    if not valid then return fail("invalid_config") end
-
-    local text = normalizeText(input)
-    local matches = getPrefixMatches(text)
-    local segment = text
-    if #matches > 1 then return fail("ambiguous_announcement") end
-    if #matches == 1 then
-        local match = matches[1]
-        local remainder = text:sub(match.last + 1)
-        segment = (remainder:match("^[^\n]*") or ""):match("^[^%.!%?;,]*") or ""
-    elseif config.requirePrefix then
-        return fail("no_prefix")
-    end
-    if segment:match("^%s*$") then return fail("no_code") end
-
-    if mode == "3" then
-        local code, reason = parseWords(segment)
-        if code then return { ok = true, code = code, mode = "3", format = "three-word" } end
-        return fail(reason)
-    elseif mode == "4" then
-        local code, reason = parseDigits(segment)
-        if code then return { ok = true, code = code, mode = "4", format = "four-digit" } end
-        return fail(reason)
-    end
-
-    local digits, digitReason = parseDigits(segment)
-    if digits then return { ok = true, code = digits, mode = "4", format = "four-digit" } end
-    local words, wordReason = parseWords(segment)
-    if words then return { ok = true, code = words, mode = "3", format = "three-word" } end
-    if digitReason == "invalid_digit_count" or digitReason == "invalid_digits" then return fail(digitReason) end
-    return fail(wordReason or digitReason or "no_code")
-end
-
---==============================================================
--- HISTORY / PROCESSOR
---==============================================================
-
-local history = {}
-local function addHistory(result)
-    for _, entry in ipairs(history) do
-        if entry.code == result.code and entry.format == result.format then
-            return false
+            if isThreeWords(cleaned) then
+                addCandidate(cleaned, "three-word")
+            end
         end
     end
-    table.insert(history, 1, {
-        code = result.code,
-        mode = result.mode,
-        format = result.format,
-        timestamp = os.date("%Y-%m-%d %H:%M:%S"),
+
+    -- Reject ambiguous automatic results.
+
+    if mode == "auto" and #candidates > 1 then
+        Statistics.rejected = Statistics.rejected + 1
+
+        local result = {
+            success = false,
+            ambiguous = true,
+            reason = "Multiple possible codes found.",
+            codes = candidates,
+        }
+
+        addHistory({
+            timestamp = os.time(),
+            input = text,
+            success = false,
+            reason = result.reason,
+            codes = candidates,
+        })
+
+        return result
+    end
+
+    if #candidates == 0 then
+        Statistics.rejected = Statistics.rejected + 1
+
+        local result = {
+            success = false,
+            reason = "No valid code found.",
+            codes = {},
+        }
+
+        addHistory({
+            timestamp = os.time(),
+            input = text,
+            success = false,
+            reason = result.reason,
+            codes = {},
+        })
+
+        return result
+    end
+
+    Statistics.detected = Statistics.detected + 1
+
+    local result = {
+        success = true,
+        ambiguous = false,
+        reason = "Code detected.",
+        codes = candidates,
+    }
+
+    addHistory({
+        timestamp = os.time(),
+        input = text,
+        success = true,
+        reason = result.reason,
+        codes = candidates,
     })
-    while #history > config.maxHistoryEntries do table.remove(history) end
-    return true
-end
 
-local function process(input, mode)
-    local result = detect(input, mode)
-    if not result.ok then result.status = "IGNORED" return result end
-    if addHistory(result) then
-        result.status = "NEW"
-    else
-        result.status = "DUPLICATE"
-    end
     return result
 end
 
---==============================================================
--- UI / THEME
---==============================================================
+-- History
 
-local PALETTES = {
+function CodeSentry.getHistory()
+    local copy = {}
+
+    for index, entry in ipairs(History) do
+        copy[index] = entry
+    end
+
+    return copy
+end
+
+function CodeSentry.searchHistory(query)
+    query = normalize(query or "")
+
+    if query == "" then
+        return CodeSentry.getHistory()
+    end
+
+    local results = {}
+
+    for _, entry in ipairs(History) do
+        local input = normalize(entry.input or "")
+        local reason = normalize(entry.reason or "")
+
+        if input:find(query, 1, true)
+            or reason:find(query, 1, true) then
+            results[#results + 1] = entry
+        else
+            for _, code in ipairs(entry.codes or {}) do
+                if normalize(code.value):find(query, 1, true) then
+                    results[#results + 1] = entry
+                    break
+                end
+            end
+        end
+    end
+
+    return results
+end
+
+function CodeSentry.clearHistory()
+    History = {}
+    return true
+end
+
+-- Settings
+
+function CodeSentry.getSettings()
+    local copy = {}
+
+    for key, value in pairs(Config) do
+        copy[key] = value
+    end
+
+    return copy
+end
+
+function CodeSentry.setSetting(key, value)
+    if Config[key] == nil then
+        return false, "Unknown setting."
+    end
+
+    if key == "defaultMode" then
+        if value ~= "auto" and value ~= "3" and value ~= "4" then
+            return false, "Mode must be auto, 3, or 4."
+        end
+    elseif key == "requiredPrefix" then
+        if type(value) ~= "string" then
+            return false, "Prefix must be text."
+        end
+    elseif key == "caseSensitive" then
+        if type(value) ~= "boolean" then
+            return false, "Expected true or false."
+        end
+    elseif key == "maximumHistory" then
+        if type(value) ~= "number"
+            or value < 1
+            or value % 1 ~= 0 then
+            return false, "History limit must be a positive integer."
+        end
+    end
+
+    Config[key] = value
+
+    while #History > Config.maximumHistory do
+        table.remove(History)
+    end
+
+    return true, "Setting updated."
+end
+
+-- Statistics
+
+function CodeSentry.getStatistics()
+    return {
+        processed = Statistics.processed,
+        detected = Statistics.detected,
+        rejected = Statistics.rejected,
+        historyCount = #History,
+    }
+end
+
+function CodeSentry.resetStatistics()
+    Statistics.processed = 0
+    Statistics.detected = 0
+    Statistics.rejected = 0
+
+    return true
+end
+
+-- Self-tests
+
+function CodeSentry.runTests()
+    local tests = {
+        {
+            name = "Three-word detection",
+            input = "Golden Strawberry Elephant",
+            mode = "3",
+            expected = true,
+        },
+        {
+            name = "Four-digit detection",
+            input = "1234",
+            mode = "4",
+            expected = true,
+        },
+        {
+            name = "Invalid digit length",
+            input = "12345",
+            mode = "4",
+            expected = false,
+        },
+        {
+            name = "Invalid word count",
+            input = "Golden Strawberry",
+            mode = "3",
+            expected = false,
+        },
+        {
+            name = "Empty input",
+            input = "",
+            mode = "auto",
+            expected = false,
+        },
+        {
+            name = "Unknown mode",
+            input = "1234",
+            mode = "invalid",
+            expected = false,
+        },
+    }
+
+    local results = {
+        passed = 0,
+        failed = 0,
+        details = {},
+    }
+
+    for _, test in ipairs(tests) do
+        local result = CodeSentry.detect(test.input, test.mode)
+
+        local passed = result.success == test.expected
+
+        if test.name == "Unknown mode" then
+            passed = result.success == false
+                and result.reason == "Unknown detection mode."
+        end
+
+        if passed then
+            results.passed = results.passed + 1
+        else
+            results.failed = results.failed + 1
+        end
+
+        results.details[#results.details + 1] = {
+            name = test.name,
+            passed = passed,
+            expected = test.expected,
+            actual = result.success,
+        }
+    end
+
+    return results
+end
+
+-- Version information
+
+function CodeSentry.getVersion()
+    return CodeSentry.VERSION
+end
+
+return CodeSentry
+ {
     dark = {
         Background = Color3.fromRGB(12,16,25), Surface = Color3.fromRGB(23,30,43),
         SurfaceAlt = Color3.fromRGB(31,41,58), Input = Color3.fromRGB(15,21,33),
